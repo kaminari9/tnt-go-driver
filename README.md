@@ -23,12 +23,27 @@ TNT go 的硬件放到今天依然讲究，只是官方早已不再更新，接�
 - **退出**：菜单最下方“退出 TNT Go 驱动”。退出后不会自动拉起；双击 `~/Applications/TNTGoDriver.app` 重新打开，重新登录 Mac 也会自动启动。
 - **电量**：菜单栏显示，15% 以下未充电时显示低电量图标。
 
+## 和 TNT Studio 有什么区别
+
+两个项目服务同一台设备，但装在不同的地方，互不依赖：
+
+| | [TNT Go Driver](https://github.com/kaminari9/tnt-go-driver) | [TNT Studio](https://github.com/kaminari9/tntstudio-desk) |
+| --- | --- | --- |
+| 一句话 | 让 Mac 认识 TNT go | 让 TNT go 自己好用 |
+| 装在哪里 | Mac 上 | TNT go 里（内置的安卓 9） |
+| 什么时候用 | 接上 Mac，当外接屏、触控板和手写板 | 不接电脑，当一台独立的小平板 |
+| 做什么 | 手势、触屏、压感笔、亮度、音量、电量、摄像头开关 | 桌面、应用查找、画板、局域网快传、摄像头推流、功能键 |
+| 需要什么 | 一台 Mac | 无线版 TNT go，并已打开 ADB 网络调试 |
+| 形式 | macOS 菜单栏程序（Objective-C） | 安卓桌面应用（Java） |
+
+**只想接 Mac 用，装本项目就够了。** TNT Studio 需要内置安卓的无线版，有线版用不了。
+
 ## 适用环境
 
 - **设备**：Smartisan TNT go，USB `31CE:5101`，用支持视频的 USB-C 线连接。视频口不给 TNT go 充电，需要另接电源。
-- **已测试**：Mac mini（M4）、macOS 27.3，真机使用的是 v6.1。
+- **已测试**：TNT go 无线版（用线连接）、Mac mini（M4）、macOS 27.3，真机使用的是 v6.1。
 - **v6.2 的改动**：改为按硬件型号识别串口、自动识别 Mac 内置扬声器，好让其他人的设备也能用。识别逻辑已单独测试，**还没有接 TNT go 做完整真机验证**。
-- **未测试**：其他 Mac 机型、更早的 macOS、Intel Mac（能编译，没有实机跑过）、TNT go 无线版。
+- **未测试**：其他 Mac 机型、更早的 macOS、Intel Mac（能编译，没有实机跑过）、TNT go 有线版。
 
 欢迎在 Issues 里反馈你的机型、系统版本和结果，成功或失败都有用。
 
