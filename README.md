@@ -6,9 +6,9 @@
 
 <img src="docs/menu.png" width="420" alt="TNT Go Driver 菜单：电量、屏幕背光、声音输出、音量、触控板、触屏、手写笔、摄像头开关">
 
-*点开菜单栏的小锤子，就是这个界面（v6.2）。图中的电量、背光等读数为示例。*
+*点开菜单栏的小锤子，就是这个界面（v6.3）。图中的电量、背光等读数为示例。*
 
-> **English**: An unofficial, user-space macOS driver and menu bar utility for the Smartisan TNT go portable display (USB `31CE:5101`). It adds touchpad gestures, touchscreen, pressure-sensitive pen, hardware backlight, volume, battery and camera power control. No kernel extension, no SIP changes. Build from source with `bash install.sh`. MIT licensed.
+> **English**: An unofficial, user-space macOS driver and menu bar utility for the Smartisan TNT go portable display (USB `31CE:5101`). Touchpad gestures, touchscreen, pressure-sensitive pen, real backlight control, volume, battery, voice key and camera power switch. No kernel extension, no SIP changes. Download the DMG from [Releases](https://github.com/kaminari9/tnt-go-driver/releases), drag it to Applications, then allow it in System Settings > Privacy & Security. The interface follows your system language ([screenshot](docs/menu-en.png)). MIT licensed.
 
 ## 为什么做这个
 
@@ -19,10 +19,18 @@ TNT go 的硬件放到今天依然讲究，只是官方早已不再更新，接�
 ## 功能
 - **屏幕亮度**：菜单滑杆、快捷档位、键盘亮度键（按住连续调）。`AT+BKL=9..2000`，锤子出厂感知曲线。重新连接后恢复上次亮度。
 - **声音**：Mac 扬声器 / TNT Go 一键切换。TNT Go 没有硬件音量，经 `BlackHole 2ch` 转送来调音量，需要麦克风权限（只转送，不录音）。
-- **触控板**：移动、点按、拖拽、双指滚动（带惯性）、捏合缩放、三指手势或三指拖移、打字防误触。
+- **触控板**：移动、点按、拖拽、双指滚动（带惯性）、捏合缩放、打字防误触，以及多指手势：
+
+  | 手势 | 效果 |
+  | --- | --- |
+  | 三指或四指左右滑 | 切换桌面 |
+  | 三指或四指上滑 / 下滑 | 调度中心 / 当前 App 的所有窗口 |
+  | 四指捏合 / 张开 | 打开“App” / 显示桌面 |
+  | 三指拖移（默认关） | 拖动窗口或选字，打开后切桌面改用四指 |
+
 - **触屏**：点按、拖动、长按右键、双指滚动和缩放。手指按下后先判断意图再发点击。
 - **手写笔**：1:1 映射、压感三档、侧键右键。“绘图软件模式”额外发送倾斜和橡皮擦，默认关。
-- **键盘**：亮度键、截屏键、搜索键；7 个专用键（usage `0xA5..0xAB`）可在“键盘专用键设置”里分配。
+- **键盘**：亮度键、截屏键、搜索键、语音键，另有 7 个专用键可在菜单里分配。语音键默认启动系统听写（需在“系统设置 → 键盘 → 听写”里把快捷键设为“按两下 Control 键”），也可以改成发送 F15，给其他语音输入软件用。
 - **摄像头**：菜单勾选即开关，关闭是断电（`AT+CAMON` / `AT+CAMOFF`）。
 - **退出**：菜单最下方“退出 TNT Go 驱动”。退出后不会自动拉起；双击 `~/Applications/TNTGoDriver.app` 重新打开，重新登录 Mac 也会自动启动。
 - **电量**：菜单栏显示，15% 以下未充电时显示低电量图标。
@@ -45,27 +53,32 @@ TNT go 的硬件放到今天依然讲究，只是官方早已不再更新，接�
 ## 适用环境
 
 - **设备**：Smartisan TNT go，USB `31CE:5101`，用支持视频的 USB-C 线连接。视频口不给 TNT go 充电，需要另接电源。
-- **已测试**：TNT go 无线版（用线连接）、Mac mini（M4）、macOS 27.3，真机使用的是 v6.1。
-- **v6.2 的改动**：改为按硬件型号识别串口、自动识别 Mac 内置扬声器，好让其他人的设备也能用。识别逻辑已单独测试，**还没有接 TNT go 做完整真机验证**。
+- **系统**：macOS 13 或更高，Apple 芯片和 Intel 都提供。
+- **真机用过的版本**：v6.1，TNT go 无线版（用线连接）、Mac mini（M4）、macOS 27.3。
+- **v6.3 是预发布版**：四指手势、三指下滑、语音键，以及 v6.2 的设备识别，都通过了模拟数据测试，**还没有接 TNT go 验证**。
 - **未测试**：其他 Mac 机型、更早的 macOS、Intel Mac（能编译，没有实机跑过）、TNT go 有线版。
 
 欢迎在 Issues 里反馈你的机型、系统版本和结果，成功或失败都有用。
 
 ## 安装 / 更新
 
-目前只提供源码安装，没有打包好的 App。
+### 下载安装包（推荐）
 
-1. 安装 Xcode 命令行工具（已装过可跳过）：`xcode-select --install`
-2. 下载并安装：
-
-   ```bash
-   git clone https://github.com/kaminari9/tnt-go-driver.git
-   cd tnt-go-driver
-   bash install.sh
-   ```
-
-3. 在“系统设置 → 隐私与安全性”里，给 TNT Go Driver 打开**辅助功能**和**输入监控**。
+1. 从 [Releases](https://github.com/kaminari9/tnt-go-driver/releases) 下载 DMG，把 `TNTGoDriver` 拖进“应用程序”，再从那里打开。
+2. 第一次会被 macOS 拦下，因为这个项目没有付费的苹果开发者签名。到“系统设置 → 隐私与安全性”，往下找到 TNTGoDriver，点“仍要打开”。
+3. 点菜单栏的小锤子，按提示打开**输入监控**和**辅助功能**。
 4. 可选：想用 TNT go 的扬声器并调节音量，先装 [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole)，再按提示允许麦克风权限。只用 Mac 的扬声器，可以不装。
+
+之后登录 Mac 会自动启动。更新时下载新版覆盖即可，不用重新授权。
+
+### 从源码安装
+
+```bash
+xcode-select --install     # 已装过可跳过
+git clone https://github.com/kaminari9/tnt-go-driver.git
+cd tnt-go-driver
+bash install.sh            # 装到 ~/Applications
+```
 
 脚本会在本机生成一个自签名证书（`~/Library/Application Support/TNTGoDriver/signing`），这样重新编译后不用重新授权，别删这个目录。
 
@@ -76,12 +89,13 @@ TNT go 的硬件放到今天依然讲究，只是官方早已不再更新，接�
 ```bash
 launchctl bootout gui/$(id -u)/com.ray.tnt-go-driver
 rm ~/Library/LaunchAgents/com.ray.tnt-go-driver.plist
-rm -r ~/Applications/TNTGoDriver.app ~/Library/"Application Support"/TNTGoDriver
+rm -rf /Applications/TNTGoDriver.app ~/Applications/TNTGoDriver.app
+rm -rf ~/Library/"Application Support"/TNTGoDriver
 ```
 
 ## 隐私
 
-驱动没有联网功能。输入监控用来读取 TNT go 的触控和按键；麦克风权限只用于把系统声音从 BlackHole 转送到 TNT go，不录音。
+驱动没有联网功能，“查看更新”只是打开浏览器里的下载页。输入监控用来读取 TNT go 的触控和按键；麦克风权限只用于把系统声音从 BlackHole 转送到 TNT go，不录音。
 
 ## 音量和亮度是怎么实现的
 
@@ -109,14 +123,22 @@ rm -r ~/Applications/TNTGoDriver.app ~/Library/"Application Support"/TNTGoDriver
 - 诊断：`defaults write com.ray.tnt-go-driver debug -bool YES` 后重启驱动，日志 `~/Library/Logs/tnt-go-driver.log`，用完 `defaults delete com.ray.tnt-go-driver debug`。
 - 笔的落点微调：`defaults write com.ray.tnt-go-driver pen_offset_x -float 2`（`pen_offset_y` 同理），重启驱动生效。
 
+## 参与开发
+
+- `tnt_core.h` 是纯逻辑（亮度曲线、四指手势识别），`tnt_trackpad.m` 是驱动本体。
+- `./tests/run.sh` 用模拟的硬件数据检查手势和按键，不需要 TNT go，也不会操作你的电脑。
+- `./build.sh` 编译，`./package.sh` 生成 DMG。
+
 ## 同类项目
 
 TNT go 在 Mac 上不止这一个选择，按需要挑：
 
-- [tntgo-mac](https://github.com/TZDXF/tntgo-mac)：有 DMG 安装包，支持 macOS 27 原生触屏，手势更丰富。
-- [tntgo-bridge](https://github.com/MIANBIZHEJIHUA/tntgo-bridge)：有 DMG 安装包，支持语音键映射和悬浮键盘。
+- [tntgo-mac](https://github.com/TZDXF/tntgo-mac)：手写笔支持最细，触屏是系统原生触摸；需要 macOS 27，按它的开发文档，没有苹果开发者签名时，触屏驱动要关闭 SIP 才能安装。
+- [tntgo-bridge](https://github.com/MIANBIZHEJIHUA/tntgo-bridge)：上手简单，有语音键映射和悬浮键盘，音量调节自带虚拟声卡。
 
-它们都会接管同一套触控设备，不要和本驱动同时运行。
+本驱动的长处是直接控制硬件：屏幕背光、电量和摄像头断电。
+
+它们都会接管同一套触控设备，**只能运行一个**，同时运行时小锤子菜单会提醒。另外，tntgo-mac 安装音量驱动时会移除 BlackHole 2ch，换回本驱动后要重新安装 BlackHole 才能调 TNT go 的音量。
 
 更多锤子相关项目见 [awesome-smartisanOS](https://github.com/CashewTeam/awesome-smartisanOS)。
 

@@ -1,0 +1,24 @@
+TNT Go Driver 安装说明
+
+1. 把 TNTGoDriver 拖到旁边的 Applications（应用程序）文件夹。
+2. 从“应用程序”里打开它。第一次会被 macOS 拦下，因为这个爱好者项目没有付费的苹果开发者签名。
+   到“系统设置 → 隐私与安全性”，往下找到 TNTGoDriver，点“仍要打开”。
+3. 点菜单栏里的小锤子，按提示打开“输入监控”和“辅助功能”两个权限。
+4. 用支持视频的 Type-C 线，接到 TNT Go 靠内侧的接口。
+
+以后登录 Mac 会自动启动。想调 TNT Go 扬声器的音量，再装免费的 BlackHole 2ch。
+
+如果之前装过 tntgo-mac 或 TNT Go Bridge，请先退出它们，只保留一个。
+
+----------------------------------------------------------------
+
+1. Drag TNTGoDriver to the Applications folder next to it.
+2. Open it from Applications. macOS blocks it the first time, because this hobby project has no paid
+   Apple developer signature. Go to System Settings > Privacy & Security, scroll down to TNTGoDriver
+   and click "Open Anyway".
+3. Click the hammer in the menu bar and turn on Input Monitoring and Accessibility.
+4. Connect the inner USB-C port of the TNT Go with a cable that carries video.
+
+It starts by itself when you log in. For TNT Go speaker volume, also install the free BlackHole 2ch.
+
+https://github.com/kaminari9/tnt-go-driver

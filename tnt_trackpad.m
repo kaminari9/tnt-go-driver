@@ -1,4 +1,4 @@
-// Smartisan TNT go (0x31ce:0x5101) macOS Unified Driver & Menu Bar Utility (v6.2)
+// Smartisan TNT go (0x31ce:0x5101) macOS Unified Driver & Menu Bar Utility
 // Features:
 //   - Menu Bar Status Item: live TNT Go battery %, wattage, temp, hardware LCD backlight
 //     slider (AT+BKL), feature toggles, stylus pressure presets, hardware camera toggle.
@@ -13,8 +13,7 @@
 //   - Keyboard Top-Row Hardware Integration (Report ID 1/9): hardware brightness +/- via
 //     serial AT+BKL, PrintScreen -> macOS Cmd+Shift+4 screenshot, Search -> Spotlight.
 //
-// Build: clang -O2 -Wall -Wextra -fobjc-arc -framework Cocoa -framework CoreFoundation \
-//        -framework IOKit -framework ApplicationServices tnt_trackpad.m -o tnt_trackpad
+// Build: ./build.sh    Tests: ./tests/run.sh
 
 #import <Cocoa/Cocoa.h>
 #import <AVFoundation/AVFoundation.h>
@@ -41,6 +40,15 @@
 #include <unistd.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
+#include "tnt_core.h"
+
+#define TNT_VERSION "6.3"
+#ifndef TNT_LABEL
+#define TNT_LABEL "com.ray.tnt-go-driver"   // bundle id and LaunchAgent label
+#endif
+#define TNT_RELEASES_URL "https://github.com/kaminari9/tnt-go-driver/releases"
+#define BLACKHOLE_URL "https://github.com/ExistentialAudio/BlackHole"
 
 #define TNT_VID 0x31ce
 #define TNT_PID 0x5101
@@ -67,6 +75,7 @@ typedef struct {
     bool pinch_zoom;
     bool three_finger_drag;
     bool three_finger_gestures;
+    bool four_finger_gestures;
     bool enable_pen;
     bool enable_touchscreen;
     bool enable_hw_keys;
@@ -87,6 +96,7 @@ static Config g_cfg = {
     .pinch_zoom = true,
     .three_finger_drag = false,
     .three_finger_gestures = true,
+    .four_finger_gestures = true,
     .enable_pen = true,
     .enable_touchscreen = true,
     .enable_hw_keys = true,
@@ -172,6 +182,7 @@ static int g_tp_click_count = 0;
 
 static double g_3f_dx = 0, g_3f_dy = 0;
 static bool g_3f_triggered = false;
+static MultiTouch g_mf;
 
 // Touchpad pinch-zoom state
 static double g_prev_2f_sep = -1.0;
@@ -234,9 +245,10 @@ static CFRunLoopTimerRef g_mom_timer = NULL;
 static int g_bkl_key_dir = 0;
 static double g_bkl_key_next = 0;
 
-// The seven dedicated keys (keyboard usages 0xA5..0xAB) that macOS ignores
+// The seven dedicated keys (keyboard usages 0xA5..0xAB) and the voice key (0xAC) that macOS ignores
 #define SPECIAL_FIRST 0xA5
-#define SPECIAL_COUNT 7
+#define SPECIAL_COUNT 8
+#define SPECIAL_VOICE 7
 static _Atomic int g_special_action[SPECIAL_COUNT];
 static _Atomic int g_special_last = -1;
 static uint8_t g_special_prev = 0;
@@ -262,6 +274,14 @@ static _Atomic uint32_t g_bridge_peak_ppm = 0; // debug meter: peak sent to TNT 
 static TNTAppDelegate *g_app_delegate = nil;
 
 // -------------------- Utility Helpers --------------------
+
+// Chinese for Chinese systems, English for everyone else
+static NSString *L(NSString *zh, NSString *en) {
+    static bool is_zh;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ is_zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"]; });
+    return is_zh ? zh : en;
+}
 
 static double now_sec(void) {
     struct timespec ts;
@@ -868,26 +888,6 @@ static void sync_audio_bridge_state(void) {
     }
 }
 
-// Panel MCU accepts 9..2000 (3000 -> +ERROR=100). Perceptual curve is Smartisan's own
-// BrightnessPanel formula: UI 0/25/50/75/100 -> MCU 9/58/207/762/2000.
-static double bkl_curve(double ui) {
-    return ((0.0033 * ui - 0.1708) * ui + 4.3464) * ui + 5.0814;
-}
-static int bkl_ui_to_mcu(double ui) {
-    ui = fmin(fmax(ui, 0.0), 100.0);
-    return (int)fmin(fmax(trunc(bkl_curve(ui)), 9.0), 2000.0);
-}
-static double bkl_mcu_to_ui(int mcu) {
-    double lo = 0.0, hi = 100.0;
-    if (mcu <= bkl_ui_to_mcu(0)) return 0.0;
-    if (mcu >= 2000) return 100.0;
-    for (int i = 0; i < 24; i++) {
-        double mid = (lo + hi) * 0.5;
-        if (bkl_curve(mid) < mcu) lo = mid; else hi = mid;
-    }
-    return (lo + hi) * 0.5;
-}
-
 static _Atomic int g_bkl_target = 1000;
 static _Atomic bool g_bkl_pending = false;
 
@@ -1120,6 +1120,29 @@ static void post_pen_proximity(bool enter) {
     CGEventSetIntegerValueField(ev, kCGTabletProximityEventEnterProximity, enter ? 1 : 0);
     CGEventPost(kCGHIDEventTap, ev);
     CFRelease(ev);
+}
+
+static void open_app_launcher(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (NSString *p in @[@"/System/Applications/Apps.app", @"/System/Applications/Launchpad.app"]) {
+            if (![NSFileManager.defaultManager fileExistsAtPath:p]) continue;
+            [NSWorkspace.sharedWorkspace openApplicationAtURL:[NSURL fileURLWithPath:p]
+                configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+            return;
+        }
+    });
+}
+
+static void run_multi_gesture(MultiGesture g) {
+    switch (g) {
+        case MF_LEFT:   post_key_combo(124, kCGEventFlagMaskControl); break; // next space
+        case MF_RIGHT:  post_key_combo(123, kCGEventFlagMaskControl); break; // previous space
+        case MF_UP:     post_key_combo(126, kCGEventFlagMaskControl); break; // Mission Control
+        case MF_DOWN:   post_key_combo(125, kCGEventFlagMaskControl); break; // App Expose
+        case MF_PINCH:  open_app_launcher(); break;
+        case MF_SPREAD: post_key_combo(103, 0); break;                       // show desktop
+        default: break;
+    }
 }
 
 static void stop_momentum(void) {
@@ -1422,6 +1445,7 @@ static void process_tp_frame(const FrameBuilder *fb) {
         g_touch_moved = false;
         g_had_phys_btn_in_touch = false;
         g_typing_suppressed_touch = false;
+        mf_reset(&g_mf);
         reset_touch_tracking();
         return;
     }
@@ -1499,6 +1523,27 @@ static void process_tp_frame(const FrameBuilder *fb) {
             next_by_id[id].y = active[i].y;
         }
         memcpy(g_prev_by_id, next_by_id, sizeof(g_prev_by_id));
+    }
+
+    // Once a fourth finger lands the whole touch belongs to four-finger gestures: fingers leaving one
+    // by one must not turn into a three-finger swipe, a scroll or a pointer jump.
+    if (g_cfg.four_finger_gestures && (nf >= 4 || g_mf.seen)) {
+        if (g_3f_dragging) {
+            g_3f_dragging = false;
+            g_3f_drag_release_at = 0;
+            post_mouse_button(kCGMouseButtonLeft, false, 1);
+        }
+        g_touch_moved = true;
+        g_has_last_pos = false;
+        g_prev_fingers = nf;
+        if (nf >= 4) {
+            double xs[MAX_CONTACTS], ys[MAX_CONTACTS];
+            for (int i = 0; i < nf; i++) { xs[i] = active[i].x; ys[i] = active[i].y; }
+            // g_3f_triggered: the first three fingers already fired this swipe
+            if (g_3f_triggered) { g_mf.seen = true; g_mf.fired = true; }
+            run_multi_gesture(mf_feed(&g_mf, nf, xs, ys));
+        }
+        return;
     }
 
     if (g_prev_fingers >= 2 && nf == 1 && !g_left_down) {
@@ -1595,6 +1640,11 @@ static void process_tp_frame(const FrameBuilder *fb) {
         if (g_cfg.three_finger_drag) {
             g_3f_drag_release_at = 0;
             if (!g_3f_dragging) {
+                // Needs a little travel first: otherwise a four-finger swipe whose last finger lands late
+                // (or three fingers just resting) would click whatever is under the pointer
+                g_3f_dx += raw_dx;
+                g_3f_dy += raw_dy;
+                if (hypot(g_3f_dx, g_3f_dy) < 24.0) { g_prev_fingers = nf; return; }
                 g_3f_dragging = true;
                 g_tp_click_count = 1;
                 post_mouse_button(kCGMouseButtonLeft, true, 1);
@@ -1615,6 +1665,10 @@ static void process_tp_frame(const FrameBuilder *fb) {
                 post_key_combo(126, kCGEventFlagMaskControl);
                 g_3f_triggered = true;
                 g_gesture_cooldown_until = t + 0.45;
+            } else if (g_3f_dy > 180.0 && fabs(g_3f_dy) > fabs(g_3f_dx) * 1.4) {
+                post_key_combo(125, kCGEventFlagMaskControl); // App Expose
+                g_3f_triggered = true;
+                g_gesture_cooldown_until = t + 0.45;
             }
         }
     }
@@ -1622,12 +1676,32 @@ static void process_tp_frame(const FrameBuilder *fb) {
     g_prev_fingers = nf;
 }
 
-typedef struct { const char *title; } SpecialAction;
-static const SpecialAction kSpecialActions[] = {
-    {"不使用"}, {"调度中心"}, {"显示桌面"}, {"区域截图"}, {"搜索（⌘空格）"},
-    {"锁定屏幕"}, {"切换声音输出"}, {"开关摄像头"},
+typedef struct { const char *zh; const char *en; } SpecialAction;
+static const SpecialAction kSpecialActions[] = { // saved by index: only ever append
+    {"不使用", "Do nothing"}, {"调度中心", "Mission Control"}, {"显示桌面", "Show desktop"},
+    {"区域截图", "Screenshot of an area"}, {"搜索（⌘空格）", "Spotlight (⌘Space)"},
+    {"锁定屏幕", "Lock screen"}, {"切换声音输出", "Switch sound output"}, {"开关摄像头", "Camera on / off"},
+    {"系统听写（按两下 Control）", "Dictation (press Control twice)"},
+    {"发送 F15（给语音输入软件用）", "Send F15 (for voice typing apps)"},
 };
+#define SPECIAL_ACTION_DICTATION 8
 #define SPECIAL_ACTION_COUNT ((int)(sizeof(kSpecialActions) / sizeof(kSpecialActions[0])))
+
+static NSString *special_title(int a) { return L(@(kSpecialActions[a].zh), @(kSpecialActions[a].en)); }
+
+static void tap_control(void) {
+    CGEventRef down = CGEventCreateKeyboardEvent(g_ev_src, 59, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(g_ev_src, 59, false);
+    if (down && up) {
+        CGEventSetFlags(down, kCGEventFlagMaskControl);
+        CGEventSetFlags(up, 0);
+        CGEventPost(kCGHIDEventTap, down);
+        usleep(30000);
+        CGEventPost(kCGHIDEventTap, up);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+}
 
 static void run_special_action(int a) {
     switch (a) {
@@ -1640,6 +1714,8 @@ static void run_special_action(int a) {
                     if (g_audio_bridge_active) stop_tnt_audio_bridge(true); else request_tnt_audio_bridge(true);
                 }); break;
         case 7: set_hw_camera_async(!camera_present()); break;
+        case 8: tap_control(); usleep(60000); tap_control(); break;
+        case 9: post_key_combo(113, 0); break;
         default: break;
     }
 }
@@ -2125,6 +2201,7 @@ static void remove_cb(void *ctx, IOReturn res, void *sender, IOHIDDeviceRef dev)
         g_left_down = false;
         g_right_down = false;
         g_3f_dragging = false;
+        mf_reset(&g_mf);
         reset_touch_tracking();
         fprintf(stderr, "[tnt] Disconnected: Touchpad\n");
         fflush(stderr);
@@ -2206,7 +2283,7 @@ static void hid_engine_main(void) {
     if (ro != kIOReturnSuccess) {
         fprintf(stderr, "[tnt] IOHIDManagerOpen failed: 0x%x\n", ro);
     } else {
-        fprintf(stderr, "[tnt] Running v6.2 (touch=%d, palm=%d, pinch=%d, 3fDrag=%d, pen=%d)\n",
+        fprintf(stderr, "[tnt] Running v" TNT_VERSION " (touch=%d, palm=%d, pinch=%d, 3fDrag=%d, pen=%d)\n",
                 g_cfg.enable_touchscreen, g_cfg.palm_reject_typing,
                 g_cfg.pinch_zoom, g_cfg.three_finger_drag, g_cfg.enable_pen);
     }
@@ -2230,7 +2307,8 @@ static NSImage *createSmartisanLogoImage(void) {
     // Prefer external high-res official Smartisan logo PNG so icon can be swapped without re-signing
     NSString *extPath = [NSHomeDirectory() stringByAppendingPathComponent:
                          @"Library/Application Support/TNTGoDriver/logo.png"];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:extPath]) {
+    if (![[NSFileManager defaultManager] fileExistsAtPath:extPath]) extPath = [NSBundle.mainBundle pathForResource:@"logo" ofType:@"png"];
+    if (extPath) {
         NSImage *img = [[NSImage alloc] initWithContentsOfFile:extPath];
         if (img) {
             img.size = NSMakeSize(18, 18);
@@ -2252,6 +2330,16 @@ static NSImage *createSmartisanLogoImage(void) {
     return fallback;
 }
 
+static void open_url(NSString *u) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:u]]; }
+
+// Other TNT go drivers read the same touchpad: two at once means double movement and double clicks
+static NSString *running_conflict(void) {
+    NSDictionary *known = @{ @"dev.tntgo.mac": @"TNT Go (tntgo-mac)", @"com.tntgo.macdriver": @"TNT Go Bridge" };
+    for (NSString *bid in known)
+        if ([NSRunningApplication runningApplicationsWithBundleIdentifier:bid].count) return known[bid];
+    return nil;
+}
+
 @interface TNTAppDelegate : NSObject <NSApplicationDelegate>
 @property (strong) NSStatusItem *statusItem;
 @property (strong) NSImage *smartisanIcon;
@@ -2266,6 +2354,9 @@ static NSImage *createSmartisanLogoImage(void) {
 @property (strong) NSMenuItem *miPalmReject;
 @property (strong) NSMenuItem *miPinchZoom;
 @property (strong) NSMenuItem *miThreeFingerDrag;
+@property (strong) NSMenuItem *miFourFinger;
+@property (strong) NSMenuItem *miConflict;
+@property (strong) NSArray<NSMenuItem *> *permissionItems;
 @property (strong) NSMenuItem *miPen;
 @property (strong) NSMenuItem *miHwKeys;
 @property (strong) NSMenuItem *miMomentum;
@@ -2288,6 +2379,7 @@ static NSImage *createSmartisanLogoImage(void) {
     if ([ud objectForKey:@"palm_reject_typing"]) g_cfg.palm_reject_typing = [ud boolForKey:@"palm_reject_typing"];
     if ([ud objectForKey:@"pinch_zoom"])         g_cfg.pinch_zoom         = [ud boolForKey:@"pinch_zoom"];
     if ([ud objectForKey:@"three_finger_drag"])  g_cfg.three_finger_drag  = [ud boolForKey:@"three_finger_drag"];
+    if ([ud objectForKey:@"four_finger_gestures"]) g_cfg.four_finger_gestures = [ud boolForKey:@"four_finger_gestures"];
     if ([ud objectForKey:@"enable_pen"])         g_cfg.enable_pen         = [ud boolForKey:@"enable_pen"];
     if ([ud objectForKey:@"enable_hw_keys"])     g_cfg.enable_hw_keys     = [ud boolForKey:@"enable_hw_keys"];
     if ([ud objectForKey:@"momentum_scroll"])    g_cfg.momentum_scroll    = [ud boolForKey:@"momentum_scroll"];
@@ -2296,7 +2388,8 @@ static NSImage *createSmartisanLogoImage(void) {
     if ([ud objectForKey:@"pen_offset_y"])       g_cfg.pen_offset_y       = [ud doubleForKey:@"pen_offset_y"];
     NSArray *sk = [ud arrayForKey:@"special_keys"];
     for (int i = 0; i < SPECIAL_COUNT; i++) {
-        int a = (i < (int)sk.count && [sk[i] respondsToSelector:@selector(intValue)]) ? [sk[i] intValue] : 0;
+        int a = (i == SPECIAL_VOICE) ? SPECIAL_ACTION_DICTATION : 0;
+        if (i < (int)sk.count && [sk[i] respondsToSelector:@selector(intValue)]) a = [sk[i] intValue];
         atomic_store(&g_special_action[i], (a >= 0 && a < SPECIAL_ACTION_COUNT) ? a : 0);
     }
     if ([ud objectForKey:@"pen_max_pressure"])   g_cfg.pen_max_pressure   = [ud doubleForKey:@"pen_max_pressure"];
@@ -2308,6 +2401,7 @@ static NSImage *createSmartisanLogoImage(void) {
     [ud setBool:g_cfg.palm_reject_typing forKey:@"palm_reject_typing"];
     [ud setBool:g_cfg.pinch_zoom         forKey:@"pinch_zoom"];
     [ud setBool:g_cfg.three_finger_drag  forKey:@"three_finger_drag"];
+    [ud setBool:g_cfg.four_finger_gestures forKey:@"four_finger_gestures"];
     [ud setBool:g_cfg.enable_pen         forKey:@"enable_pen"];
     [ud setBool:g_cfg.enable_hw_keys     forKey:@"enable_hw_keys"];
     [ud setBool:g_cfg.momentum_scroll    forKey:@"momentum_scroll"];
@@ -2332,13 +2426,22 @@ static NSImage *createSmartisanLogoImage(void) {
     self.statusItem.button.imagePosition = NSImageLeft;
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"TNT Go"];
 
-    self.statusHeaderItem = [[NSMenuItem alloc] initWithTitle:@"TNT Go: 检测中..." action:nil keyEquivalent:@""];
+    self.statusHeaderItem = [[NSMenuItem alloc] initWithTitle:L(@"TNT Go: 检测中...", @"TNT Go: checking...") action:nil keyEquivalent:@""];
     [self.statusHeaderItem setEnabled:NO];
     [menu addItem:self.statusHeaderItem];
+
+    self.miConflict = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    self.miConflict.enabled = NO;
+    self.miConflict.hidden = YES;
+    [menu addItem:self.miConflict];
+    NSMenuItem *pIM = [[NSMenuItem alloc] initWithTitle:L(@"打开“输入监控”设置…", @"Open Input Monitoring settings…") action:@selector(onOpenInputMonitoring:) keyEquivalent:@""];
+    NSMenuItem *pAX = [[NSMenuItem alloc] initWithTitle:L(@"打开“辅助功能”设置…", @"Open Accessibility settings…") action:@selector(onOpenAccessibility:) keyEquivalent:@""];
+    self.permissionItems = @[pIM, pAX];
+    for (NSMenuItem *it in self.permissionItems) { it.target = self; it.hidden = YES; [menu addItem:it]; }
     [menu addItem:[NSMenuItem separatorItem]];
 
     // Hardware LCD Backlight slider view
-    self.bklLabelItem = [[NSMenuItem alloc] initWithTitle:@"屏幕硬件背光: 100%" action:nil keyEquivalent:@""];
+    self.bklLabelItem = [[NSMenuItem alloc] initWithTitle:L(@"屏幕硬件背光: 100%", @"Screen backlight: 100%") action:nil keyEquivalent:@""];
     [self.bklLabelItem setEnabled:NO];
     [menu addItem:self.bklLabelItem];
 
@@ -2355,9 +2458,10 @@ static NSImage *createSmartisanLogoImage(void) {
     sliderItem.view = sliderWrap;
     [menu addItem:sliderItem];
 
-    NSMenuItem *bklPresetMenu = [[NSMenuItem alloc] initWithTitle:@"快捷背光档位" action:nil keyEquivalent:@""];
+    NSMenuItem *bklPresetMenu = [[NSMenuItem alloc] initWithTitle:L(@"快捷背光档位", @"Backlight presets") action:nil keyEquivalent:@""];
     NSMenu *bklSub = [[NSMenu alloc] init];
-    NSArray *presets = @[@[@"25%（夜间）", @25], @[@"50%（室内舒适）", @50], @[@"75%（明亮）", @75], @[@"100%（最亮）", @100]];
+    NSArray *presets = @[@[L(@"25%（夜间）", @"25% (night)"), @25], @[L(@"50%（室内舒适）", @"50% (indoors)"), @50],
+                         @[L(@"75%（明亮）", @"75% (bright)"), @75], @[L(@"100%（最亮）", @"100% (brightest)"), @100]];
     for (NSArray *p in presets) {
         NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:p[0] action:@selector(onBklPreset:) keyEquivalent:@""];
         it.target = self;
@@ -2370,15 +2474,15 @@ static NSImage *createSmartisanLogoImage(void) {
     [menu addItem:[NSMenuItem separatorItem]];
 
     // Built-in Audio Output Switcher & Volume Slider (replaces eqMac!)
-    self.miAudioMac = [[NSMenuItem alloc] initWithTitle:@"声音输出：Mac 扬声器（原生）" action:@selector(onAudioMac:) keyEquivalent:@""];
+    self.miAudioMac = [[NSMenuItem alloc] initWithTitle:L(@"声音输出：Mac 扬声器（原生）", @"Sound output: Mac speakers") action:@selector(onAudioMac:) keyEquivalent:@""];
     self.miAudioMac.target = self;
     [menu addItem:self.miAudioMac];
 
-    self.miAudioTntGo = [[NSMenuItem alloc] initWithTitle:@"声音输出：TNT Go 扬声器（可调音量）" action:@selector(onAudioTntGo:) keyEquivalent:@""];
+    self.miAudioTntGo = [[NSMenuItem alloc] initWithTitle:L(@"声音输出：TNT Go 扬声器（可调音量）", @"Sound output: TNT Go speakers (with volume)") action:@selector(onAudioTntGo:) keyEquivalent:@""];
     self.miAudioTntGo.target = self;
     [menu addItem:self.miAudioTntGo];
 
-    self.volLabelItem = [[NSMenuItem alloc] initWithTitle:@"扬声器音量: 50%" action:nil keyEquivalent:@""];
+    self.volLabelItem = [[NSMenuItem alloc] initWithTitle:L(@"扬声器音量: 50%", @"Volume: 50%") action:nil keyEquivalent:@""];
     [self.volLabelItem setEnabled:NO];
     [menu addItem:self.volLabelItem];
 
@@ -2397,47 +2501,51 @@ static NSImage *createSmartisanLogoImage(void) {
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    self.miTouchscreen = [[NSMenuItem alloc] initWithTitle:@"10点手指触控屏（笔靠近自动防误触）" action:@selector(toggleTouchscreen:) keyEquivalent:@""];
+    self.miTouchscreen = [[NSMenuItem alloc] initWithTitle:L(@"10点手指触控屏（笔靠近自动防误触）", @"Touchscreen (ignores your palm while the pen is near)") action:@selector(toggleTouchscreen:) keyEquivalent:@""];
     self.miTouchscreen.target = self;
     [menu addItem:self.miTouchscreen];
 
-    self.miPalmReject = [[NSMenuItem alloc] initWithTitle:@"触控板：打字防误触" action:@selector(togglePalmReject:) keyEquivalent:@""];
+    self.miPalmReject = [[NSMenuItem alloc] initWithTitle:L(@"触控板：打字防误触", @"Touchpad: ignore touches while typing") action:@selector(togglePalmReject:) keyEquivalent:@""];
     self.miPalmReject.target = self;
     [menu addItem:self.miPalmReject];
 
-    self.miPinchZoom = [[NSMenuItem alloc] initWithTitle:@"触控板/触屏：双指捏合缩放" action:@selector(togglePinch:) keyEquivalent:@""];
+    self.miPinchZoom = [[NSMenuItem alloc] initWithTitle:L(@"触控板/触屏：双指捏合缩放", @"Touchpad / touchscreen: pinch to zoom") action:@selector(togglePinch:) keyEquivalent:@""];
     self.miPinchZoom.target = self;
     [menu addItem:self.miPinchZoom];
 
-    self.miThreeFingerDrag = [[NSMenuItem alloc] initWithTitle:@"触控板：三指拖移（关=三指切桌面）" action:@selector(toggle3fDrag:) keyEquivalent:@""];
+    self.miThreeFingerDrag = [[NSMenuItem alloc] initWithTitle:L(@"触控板：三指拖移（关=三指切桌面）", @"Touchpad: three-finger drag (off = three-finger swipes)") action:@selector(toggle3fDrag:) keyEquivalent:@""];
     self.miThreeFingerDrag.target = self;
     [menu addItem:self.miThreeFingerDrag];
 
-    self.miPen = [[NSMenuItem alloc] initWithTitle:@"手写笔 1:1 副屏映射" action:@selector(togglePen:) keyEquivalent:@""];
+    self.miFourFinger = [[NSMenuItem alloc] initWithTitle:L(@"触控板：四指手势（滑动 / 捏合 / 张开）", @"Touchpad: four-finger gestures (swipe / pinch / spread)") action:@selector(toggle4f:) keyEquivalent:@""];
+    self.miFourFinger.target = self;
+    [menu addItem:self.miFourFinger];
+
+    self.miPen = [[NSMenuItem alloc] initWithTitle:L(@"手写笔 1:1 副屏映射", @"Pen") action:@selector(togglePen:) keyEquivalent:@""];
     self.miPen.target = self;
     [menu addItem:self.miPen];
 
-    self.miHwKeys = [[NSMenuItem alloc] initWithTitle:@"键盘亮度键 / 截屏键 / 专用键" action:@selector(toggleHwKeys:) keyEquivalent:@""];
+    self.miHwKeys = [[NSMenuItem alloc] initWithTitle:L(@"键盘：亮度键 / 截屏键 / 语音键 / 专用键", @"Keyboard: brightness, screenshot, voice and extra keys") action:@selector(toggleHwKeys:) keyEquivalent:@""];
     self.miHwKeys.target = self;
     [menu addItem:self.miHwKeys];
 
-    self.miMomentum = [[NSMenuItem alloc] initWithTitle:@"触控板：惯性滚动" action:@selector(toggleMomentum:) keyEquivalent:@""];
+    self.miMomentum = [[NSMenuItem alloc] initWithTitle:L(@"触控板：惯性滚动", @"Touchpad: inertial scrolling") action:@selector(toggleMomentum:) keyEquivalent:@""];
     self.miMomentum.target = self;
     [menu insertItem:self.miMomentum atIndex:[menu indexOfItem:self.miPinchZoom] + 1];
 
-    self.miPenTablet = [[NSMenuItem alloc] initWithTitle:@"手写笔：绘图软件模式（倾斜 / 橡皮擦）" action:@selector(togglePenTablet:) keyEquivalent:@""];
+    self.miPenTablet = [[NSMenuItem alloc] initWithTitle:L(@"手写笔：绘图软件模式（倾斜 / 橡皮擦）", @"Pen: drawing app mode (tilt / eraser)") action:@selector(togglePenTablet:) keyEquivalent:@""];
     self.miPenTablet.target = self;
     [menu insertItem:self.miPenTablet atIndex:[menu indexOfItem:self.miPen] + 1];
 
     // Dedicated keys: press one, then find it marked in this list and pick what it does
-    NSMenuItem *skMenu = [[NSMenuItem alloc] initWithTitle:@"键盘专用键设置" action:nil keyEquivalent:@""];
+    NSMenuItem *skMenu = [[NSMenuItem alloc] initWithTitle:L(@"语音键和专用键设置", @"Voice key and extra keys") action:nil keyEquivalent:@""];
     NSMenu *skSub = [[NSMenu alloc] init];
     self.specialItems = [NSMutableArray array];
     for (int i = 0; i < SPECIAL_COUNT; i++) {
         NSMenuItem *k = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
         NSMenu *acts = [[NSMenu alloc] init];
         for (int a = 0; a < SPECIAL_ACTION_COUNT; a++) {
-            NSMenuItem *ai = [[NSMenuItem alloc] initWithTitle:@(kSpecialActions[a].title) action:@selector(onSpecialAction:) keyEquivalent:@""];
+            NSMenuItem *ai = [[NSMenuItem alloc] initWithTitle:special_title(a) action:@selector(onSpecialAction:) keyEquivalent:@""];
             ai.target = self;
             ai.tag = i * 100 + a;
             [acts addItem:ai];
@@ -2450,13 +2558,13 @@ static NSImage *createSmartisanLogoImage(void) {
     [menu addItem:skMenu];
 
     // Stylus pressure sensitivity submenu
-    NSMenuItem *penPMenu = [[NSMenuItem alloc] initWithTitle:@"手写笔压感灵敏度" action:nil keyEquivalent:@""];
+    NSMenuItem *penPMenu = [[NSMenuItem alloc] initWithTitle:L(@"手写笔压感灵敏度", @"Pen pressure") action:nil keyEquivalent:@""];
     NSMenu *penPSub = [[NSMenu alloc] init];
-    self.miPenSoft = [[NSMenuItem alloc] initWithTitle:@"偏软（轻触即粗）" action:@selector(onPenPressure:) keyEquivalent:@""];
+    self.miPenSoft = [[NSMenuItem alloc] initWithTitle:L(@"偏软（轻触即粗）", @"Soft") action:@selector(onPenPressure:) keyEquivalent:@""];
     self.miPenSoft.target = self; self.miPenSoft.tag = 1000;
-    self.miPenNormal = [[NSMenuItem alloc] initWithTitle:@"标准（推荐）" action:@selector(onPenPressure:) keyEquivalent:@""];
+    self.miPenNormal = [[NSMenuItem alloc] initWithTitle:L(@"标准（推荐）", @"Normal (recommended)") action:@selector(onPenPressure:) keyEquivalent:@""];
     self.miPenNormal.target = self; self.miPenNormal.tag = 1600;
-    self.miPenFirm = [[NSMenuItem alloc] initWithTitle:@"偏硬（细腻笔锋）" action:@selector(onPenPressure:) keyEquivalent:@""];
+    self.miPenFirm = [[NSMenuItem alloc] initWithTitle:L(@"偏硬（细腻笔锋）", @"Firm") action:@selector(onPenPressure:) keyEquivalent:@""];
     self.miPenFirm.target = self; self.miPenFirm.tag = 2600;
     [penPSub addItem:self.miPenSoft];
     [penPSub addItem:self.miPenNormal];
@@ -2467,21 +2575,26 @@ static NSImage *createSmartisanLogoImage(void) {
     [menu addItem:[NSMenuItem separatorItem]];
 
     // Hardware camera privacy control
-    self.miCamera = [[NSMenuItem alloc] initWithTitle:@"前置摄像头（关闭=断电）" action:@selector(toggleCamera:) keyEquivalent:@""];
+    self.miCamera = [[NSMenuItem alloc] initWithTitle:L(@"前置摄像头（关闭=断电）", @"Camera (off = powered down)") action:@selector(toggleCamera:) keyEquivalent:@""];
     self.miCamera.target = self;
     [menu addItem:self.miCamera];
 
-    NSMenuItem *refreshItem = [[NSMenuItem alloc] initWithTitle:@"立即刷新电量与背光" action:@selector(onRefresh:) keyEquivalent:@""];
+    NSMenuItem *refreshItem = [[NSMenuItem alloc] initWithTitle:L(@"立即刷新电量与背光", @"Refresh battery and backlight") action:@selector(onRefresh:) keyEquivalent:@""];
     refreshItem.target = self;
     [menu addItem:refreshItem];
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *restartItem = [[NSMenuItem alloc] initWithTitle:@"重启 TNT Go 驱动" action:@selector(onRestart:) keyEquivalent:@""];
+    NSMenuItem *versionItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:L(@"版本 %s，查看更新…", @"Version %s, check for updates…"), TNT_VERSION]
+                                                         action:@selector(onReleases:) keyEquivalent:@""];
+    versionItem.target = self;
+    [menu addItem:versionItem];
+
+    NSMenuItem *restartItem = [[NSMenuItem alloc] initWithTitle:L(@"重启 TNT Go 驱动", @"Restart TNT Go Driver") action:@selector(onRestart:) keyEquivalent:@""];
     restartItem.target = self;
     [menu addItem:restartItem];
 
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 TNT Go 驱动" action:@selector(onQuit:) keyEquivalent:@""];
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:L(@"退出 TNT Go 驱动", @"Quit TNT Go Driver") action:@selector(onQuit:) keyEquivalent:@""];
     quitItem.target = self;
     [menu addItem:quitItem];
 
@@ -2528,6 +2641,9 @@ static NSImage *createSmartisanLogoImage(void) {
         [self updateUI];
         return;
     }
+#ifdef TNT_NO_TCC_PROMPT // packaging tests: do not pop up system dialogs
+    self.promptedTCC = YES;
+#endif
     if (!self.promptedTCC) {
         fprintf(stderr, "[tnt] Waiting for macOS permissions (InputMonitoring=%d, Accessibility=%d)...\n",
                 (int)hid_acc, ax_ok ? 1 : 0);
@@ -2549,30 +2665,35 @@ static NSImage *createSmartisanLogoImage(void) {
     if (!g_hid_started) {
         btn.title = @" ⚠️";
         btn.appearsDisabled = NO;
-        self.statusHeaderItem.title = @"等待系统隐私授权（输入监控 + 辅助功能）";
+        self.statusHeaderItem.title = L(@"等待系统隐私授权（输入监控 + 辅助功能）", @"Needs two permissions: Input Monitoring + Accessibility");
     } else if (g_tp_dev || g_pen_dev) {
         btn.appearsDisabled = NO;
         if (g_hw_bat_pct >= 0) {
             NSString *chg = (g_hw_bat_ma > 50) ? @"⚡" : (g_hw_bat_pct <= 15 ? @"🪫" : @"");
             btn.title = [NSString stringWithFormat:@" %@%d%%", chg, g_hw_bat_pct];
             double watts = fabs((g_hw_bat_mv / 1000.0) * (g_hw_bat_ma / 1000.0));
-            NSString *chgTxt = (g_hw_bat_ma > 50) ? @"充电" : @"放电";
+            NSString *chgTxt = (g_hw_bat_ma > 50) ? L(@"充电", @"charging") : L(@"放电", @"on battery");
             self.statusHeaderItem.title = [NSString stringWithFormat:@"TNT Go: %d%% (%@ %.1fW · %.1f°C · %d lux)",
                                            g_hw_bat_pct, chgTxt, watts, g_hw_bat_temp, g_hw_lux >= 0 ? g_hw_lux : 0];
         } else {
             btn.title = @"";
-            self.statusHeaderItem.title = @"TNT Go 已连接";
+            self.statusHeaderItem.title = L(@"TNT Go 已连接", @"TNT Go connected");
         }
     } else {
         btn.title = @"";
         btn.appearsDisabled = YES;
-        self.statusHeaderItem.title = @"TNT Go 未连接（待机中）";
+        self.statusHeaderItem.title = L(@"TNT Go 未连接（待机中）", @"TNT Go not connected");
     }
+
+    for (NSMenuItem *it in self.permissionItems) it.hidden = g_hid_started;
+    NSString *other = running_conflict();
+    self.miConflict.hidden = (other == nil);
+    if (other) self.miConflict.title = [NSString stringWithFormat:L(@"⚠️ %@ 也在运行，请只保留一个", @"⚠️ %@ is also running: keep only one"), other];
 
     // Never write to a slider the user is currently dragging
     BOOL dragging = ([NSEvent pressedMouseButtons] & 1) != 0;
     double bklUi = bkl_mcu_to_ui(g_hw_bkl);
-    self.bklLabelItem.title = [NSString stringWithFormat:@"屏幕硬件背光: %d%%", (int)llround(bklUi)];
+    self.bklLabelItem.title = [NSString stringWithFormat:L(@"屏幕硬件背光: %d%%", @"Screen backlight: %d%%"), (int)llround(bklUi)];
     if (!dragging) self.bklSlider.doubleValue = bklUi;
 
     AudioDeviceID curOut = get_default_output_device();
@@ -2580,14 +2701,15 @@ static NSImage *createSmartisanLogoImage(void) {
     self.miAudioTntGo.state   = g_audio_bridge_active ? NSControlStateValueOn : NSControlStateValueOff;
     self.miAudioMac.state = (!g_audio_bridge_active && curOut == macSpk) ? NSControlStateValueOn : NSControlStateValueOff;
     int volPct = (int)llround(g_audio_vol_ui * 100.0);
-    self.volLabelItem.title = [NSString stringWithFormat:@"%@音量: %d%%",
-                               g_audio_bridge_active ? @"TNT Go " : @"系统", volPct];
+    self.volLabelItem.title = [NSString stringWithFormat:L(@"%@音量: %d%%", @"%@volume: %d%%"),
+                               g_audio_bridge_active ? @"TNT Go " : L(@"系统", @"System "), volPct];
     if (!dragging) self.volSlider.doubleValue = volPct;
 
     self.miTouchscreen.state     = g_cfg.enable_touchscreen ? NSControlStateValueOn : NSControlStateValueOff;
     self.miPalmReject.state      = g_cfg.palm_reject_typing ? NSControlStateValueOn : NSControlStateValueOff;
     self.miPinchZoom.state       = g_cfg.pinch_zoom         ? NSControlStateValueOn : NSControlStateValueOff;
     self.miThreeFingerDrag.state = g_cfg.three_finger_drag  ? NSControlStateValueOn : NSControlStateValueOff;
+    self.miFourFinger.state      = g_cfg.four_finger_gestures ? NSControlStateValueOn : NSControlStateValueOff;
     self.miPen.state             = g_cfg.enable_pen         ? NSControlStateValueOn : NSControlStateValueOff;
     self.miHwKeys.state          = g_cfg.enable_hw_keys     ? NSControlStateValueOn : NSControlStateValueOff;
 
@@ -2597,8 +2719,10 @@ static NSImage *createSmartisanLogoImage(void) {
     int lastKey = atomic_load(&g_special_last);
     for (int i = 0; i < (int)self.specialItems.count; i++) {
         int a = atomic_load(&g_special_action[i]);
-        self.specialItems[i].title = [NSString stringWithFormat:@"专用键 %d：%s%@", i + 1, kSpecialActions[a].title,
-                                      i == lastKey ? @"  ← 刚按的" : @""];
+        NSString *name = (i == SPECIAL_VOICE) ? L(@"语音键", @"Voice key")
+                                              : [NSString stringWithFormat:L(@"专用键 %d", @"Extra key %d"), i + 1];
+        self.specialItems[i].title = [NSString stringWithFormat:L(@"%@：%@%@", @"%@: %@%@"), name, special_title(a),
+                                      i == lastKey ? L(@"  ← 刚按的", @"  ← just pressed") : @""];
         for (NSMenuItem *ai in self.specialItems[i].submenu.itemArray)
             ai.state = (ai.tag % 100 == a) ? NSControlStateValueOn : NSControlStateValueOff;
     }
@@ -2611,11 +2735,30 @@ static NSImage *createSmartisanLogoImage(void) {
 - (void)onBklSlider:(NSSlider *)sender {
     if (g_cfg.debug) { fprintf(stderr, "[dbg] %.3f BKL slider action %.1f\n", now_sec(), sender.doubleValue); fflush(stderr); }
     set_hw_backlight_ui(sender.doubleValue);
-    self.bklLabelItem.title = [NSString stringWithFormat:@"屏幕硬件背光: %d%%", (int)llround(sender.doubleValue)];
+    self.bklLabelItem.title = [NSString stringWithFormat:L(@"屏幕硬件背光: %d%%", @"Screen backlight: %d%%"), (int)llround(sender.doubleValue)];
 }
 - (void)onBklPreset:(NSMenuItem *)sender { set_hw_backlight_ui((double)sender.tag); }
 - (void)onAudioMac:(id)s { (void)s; stop_tnt_audio_bridge(true); }
-- (void)onAudioTntGo:(id)s   { (void)s; request_tnt_audio_bridge(true); }
+- (void)onAudioTntGo:(id)s {
+    (void)s;
+    bool no_bh = find_audio_device_by_name("BlackHole 2ch", true, true) == kAudioObjectUnknown;
+    bool no_tnt = find_audio_device_by_name("Smartisan TNT go", true, false) == kAudioObjectUnknown;
+    if (!no_bh && !no_tnt) { request_tnt_audio_bridge(true); return; }
+    NSAlert *a = [[NSAlert alloc] init];
+    if (no_tnt) {
+        a.messageText = L(@"没有找到 TNT Go 的扬声器", @"TNT Go speakers not found");
+        a.informativeText = L(@"请用支持数据和视频的 Type-C 线，接到 TNT Go 靠内侧的接口。", @"Use a USB-C cable that carries data and video, in the inner port of the TNT Go.");
+        [a addButtonWithTitle:L(@"好", @"OK")];
+    } else {
+        a.messageText = L(@"调节 TNT Go 的音量需要 BlackHole 2ch", @"TNT Go volume needs BlackHole 2ch");
+        a.informativeText = L(@"TNT Go 的扬声器只支持静音，不支持调音量。BlackHole 是免费开源的虚拟声卡，装好后再选一次就能调了。",
+                              @"The TNT Go speakers can only mute. BlackHole is a free, open-source virtual sound card that adds the volume control. Install it, then choose this again.");
+        [a addButtonWithTitle:L(@"去下载", @"Get BlackHole")];
+        [a addButtonWithTitle:L(@"取消", @"Cancel")];
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([a runModal] == NSAlertFirstButtonReturn && !no_tnt) open_url(@BLACKHOLE_URL);
+}
 - (void)onVolSlider:(NSSlider *)sender {
     float v = (float)(sender.doubleValue / 100.0);
     if (g_cfg.debug) { fprintf(stderr, "[dbg] %.3f VOL slider action %.2f\n", now_sec(), v); fflush(stderr); }
@@ -2626,13 +2769,17 @@ static NSImage *createSmartisanLogoImage(void) {
         set_device_volume(target, kAudioDevicePropertyScopeOutput, v);
     }
     int volPct = (int)llround(v * 100.0);
-    self.volLabelItem.title = [NSString stringWithFormat:@"%@音量: %d%%",
-                               g_audio_bridge_active ? @"TNT Go " : @"系统", volPct];
+    self.volLabelItem.title = [NSString stringWithFormat:L(@"%@音量: %d%%", @"%@volume: %d%%"),
+                               g_audio_bridge_active ? @"TNT Go " : L(@"系统", @"System "), volPct];
 }
 - (void)toggleTouchscreen:(id)s { (void)s; g_cfg.enable_touchscreen = !g_cfg.enable_touchscreen; [self savePrefs]; [self updateUI]; }
 - (void)togglePalmReject:(id)s  { (void)s; g_cfg.palm_reject_typing = !g_cfg.palm_reject_typing; [self savePrefs]; [self updateUI]; }
 - (void)togglePinch:(id)s       { (void)s; g_cfg.pinch_zoom         = !g_cfg.pinch_zoom;         [self savePrefs]; [self updateUI]; }
 - (void)toggle3fDrag:(id)s      { (void)s; g_cfg.three_finger_drag  = !g_cfg.three_finger_drag;  [self savePrefs]; [self updateUI]; }
+- (void)toggle4f:(id)s          { (void)s; g_cfg.four_finger_gestures = !g_cfg.four_finger_gestures; [self savePrefs]; [self updateUI]; }
+- (void)onOpenInputMonitoring:(id)s { (void)s; open_url(@"x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"); }
+- (void)onOpenAccessibility:(id)s   { (void)s; open_url(@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"); }
+- (void)onReleases:(id)s            { (void)s; open_url(@TNT_RELEASES_URL); }
 - (void)togglePen:(id)s         { (void)s; g_cfg.enable_pen         = !g_cfg.enable_pen;         [self savePrefs]; [self updateUI]; }
 - (void)toggleHwKeys:(id)s      { (void)s; g_cfg.enable_hw_keys     = !g_cfg.enable_hw_keys;     [self savePrefs]; [self updateUI]; }
 - (void)onPenPressure:(NSMenuItem *)s { g_cfg.pen_max_pressure = (double)s.tag; [self savePrefs]; [self updateUI]; }
@@ -2666,10 +2813,11 @@ static NSImage *createSmartisanLogoImage(void) {
     (void)s;
     if (g_tp_dev || g_pen_dev) {
         NSAlert *a = [[NSAlert alloc] init];
-        a.messageText = @"退出 TNT Go 驱动？";
-        a.informativeText = @"TNT Go 还连着。退出后它的触控板、触屏和手写笔可能无法正常使用，系统滑杆也可能拖不动，建议先拔线。\n\n重新打开：双击“个人文件夹/应用程序/TNTGoDriver”。";
-        [a addButtonWithTitle:@"退出"];
-        [a addButtonWithTitle:@"取消"];
+        a.messageText = L(@"退出 TNT Go 驱动？", @"Quit TNT Go Driver?");
+        a.informativeText = L(@"TNT Go 还连着。退出后它的触控板、触屏和手写笔可能无法正常使用，系统滑杆也可能拖不动，建议先拔线。\n\n重新打开：在“应用程序”文件夹里双击 TNTGoDriver。",
+                              @"TNT Go is still connected. Without the driver its touchpad, touchscreen and pen may not work and sliders may stop responding, so unplug it first.\n\nTo start again, open TNTGoDriver in your Applications folder.");
+        [a addButtonWithTitle:L(@"退出", @"Quit")];
+        [a addButtonWithTitle:L(@"取消", @"Cancel")];
         [NSApp activateIgnoringOtherApps:YES];
         if ([a runModal] != NSAlertFirstButtonReturn) return;
     }
@@ -2697,25 +2845,90 @@ static void refresh_menu_ui(void) {
     if (g_app_delegate) [g_app_delegate updateUI];
 }
 
-// Opened from Finder (e.g. after Quit): hand over to the LaunchAgent so restart and crash recovery keep working
+// -------------------- Start-up: the app installs its own LaunchAgent --------------------
+
+static int launchctl(NSArray<NSString *> *args) {
+    NSTask *t = [[NSTask alloc] init];
+    t.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+    t.arguments = args;
+    t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![t launchAndReturnError:nil]) return -1;
+    [t waitUntilExit];
+    return t.terminationStatus;
+}
+
+static NSString *agent_plist_path(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents/" TNT_LABEL ".plist"];
+}
+
+// launchd keeps the driver alive after a crash and starts it at login. A plain login item cannot restart it.
+static bool install_agent(NSString *exe) {
+    NSString *log = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/tnt-go-driver.log"];
+    NSDictionary *agent = @{
+        @"Label": @TNT_LABEL,
+        @"ProgramArguments": @[exe],
+        @"RunAtLoad": @YES,
+        @"KeepAlive": @{ @"SuccessfulExit": @NO }, // exit(0) is Quit: stay quit
+        @"ThrottleInterval": @5,
+        @"ProcessType": @"Interactive",
+        @"StandardOutPath": log,
+        @"StandardErrorPath": log,
+    };
+    NSString *path = agent_plist_path();
+    for (NSString *dir in @[path.stringByDeletingLastPathComponent, log.stringByDeletingLastPathComponent])
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![agent writeToURL:[NSURL fileURLWithPath:path] error:nil]) return false;
+
+    NSString *domain = [NSString stringWithFormat:@"gui/%u", getuid()];
+    launchctl(@[@"bootout", [domain stringByAppendingString:@"/" TNT_LABEL]]);
+    for (int i = 0; i < 10; i++) { // launchd may still be tearing the old one down
+        usleep(300000);
+        if (launchctl(@[@"bootstrap", domain, path]) == 0) return true;
+    }
+    return false;
+}
+
+// A disk image, or the random read-only copy macOS runs a downloaded app from until it is moved
+static bool in_temporary_place(NSString *exe) {
+    struct statfs fs;
+    return [exe containsString:@"/AppTranslocation/"] ||
+           (statfs(exe.fileSystemRepresentation, &fs) == 0 && (fs.f_flags & MNT_RDONLY));
+}
+
+// Opened from Finder: hand over to the LaunchAgent, creating or re-pointing it when needed
 static bool handed_over_to_launchd(void) {
     const char *svc = getenv("XPC_SERVICE_NAME");
     if (!svc || strncmp(svc, "application.", 12) != 0) return false;
     @autoreleasepool {
-        NSTask *t = [[NSTask alloc] init];
-        t.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
-        t.arguments = @[@"kickstart", [NSString stringWithFormat:@"gui/%u/com.ray.tnt-go-driver", getuid()]];
-        if (![t launchAndReturnError:nil]) return false;
-        [t waitUntilExit];
-        return t.terminationStatus == 0;
+        NSString *exe = NSBundle.mainBundle.executablePath;
+        if (in_temporary_place(exe)) {
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            NSAlert *a = [[NSAlert alloc] init];
+            a.messageText = L(@"请先把 TNTGoDriver 拖到“应用程序”", @"Move TNTGoDriver to Applications first");
+            a.informativeText = L(@"然后从“应用程序”里打开。直接在安装包里运行，重启后就不能自动启动了。",
+                                  @"Then open it from there. Running it from the disk image would stop it from starting at login.");
+            [NSApp activateIgnoringOtherApps:YES];
+            [a runModal];
+            return true;
+        }
+        NSDictionary *agent = [NSDictionary dictionaryWithContentsOfFile:agent_plist_path()];
+        NSArray *prog = agent[@"ProgramArguments"];
+        if ([prog isKindOfClass:NSArray.class] && [prog.firstObject isEqual:exe] &&
+            launchctl(@[@"kickstart", [NSString stringWithFormat:@"gui/%u/" TNT_LABEL, getuid()]]) == 0) return true;
+        return install_agent(exe);
     }
 }
 
 int main(int argc, const char **argv) {
-    if (handed_over_to_launchd()) return 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--debug") == 0) g_cfg.debug = true;
+        if (strcmp(argv[i], "--version") == 0) { puts(TNT_VERSION); return 0; }
+        if (strcmp(argv[i], "--install-agent") == 0) { // used by install.sh
+            @autoreleasepool { return install_agent(NSBundle.mainBundle.executablePath) ? 0 : 1; }
+        }
     }
+    if (handed_over_to_launchd()) return 0;
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];

@@ -1,0 +1,14 @@
+name: build
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./tests/run.sh
+      - run: TNT_ADHOC=1 ./build.sh
+      - run: lipo -archs dist/TNTGoDriver.app/Contents/MacOS/tnt_trackpad
