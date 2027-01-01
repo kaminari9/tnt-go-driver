@@ -4,6 +4,10 @@
 
 让 Smartisan TNT go 在 Mac 上重新好用：触控板、触屏、手写笔、屏幕亮度、音量、电量和摄像头开关，都收进菜单栏的一把小锤子里。
 
+<img src="docs/menu.png" width="420" alt="TNT Go Driver 菜单：电量、屏幕背光、声音输出、音量、触控板、触屏、手写笔、摄像头开关">
+
+*点开菜单栏的小锤子，就是这个界面（v6.2）。图中的电量、背光等读数为示例。*
+
 > **English**: An unofficial, user-space macOS driver and menu bar utility for the Smartisan TNT go portable display (USB `31CE:5101`). It adds touchpad gestures, touchscreen, pressure-sensitive pen, hardware backlight, volume, battery and camera power control. No kernel extension, no SIP changes. Build from source with `bash install.sh`. MIT licensed.
 
 ## 为什么做这个
