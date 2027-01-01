@@ -32,7 +32,7 @@ TNT go 的硬件放到今天依然讲究，只是官方早已不再更新，接�
 | 一句话 | 让 Mac 认识 TNT go | 让 TNT go 自己好用 |
 | 装在哪里 | Mac 上 | TNT go 里（内置的安卓 9） |
 | 什么时候用 | 接上 Mac，当外接屏、触控板和手写板 | 不接电脑，当一台独立的小平板 |
-| 做什么 | 手势、触屏、压感笔、亮度、音量、电量、摄像头开关 | 桌面、应用查找、画板、局域网快传、摄像头推流、功能键 |
+| 做什么 | 手势、触屏、压感笔、亮度、音量、电量、摄像头开关 | 悬浮窗切换模式、桌面、应用查找、画板、局域网快传、摄像头推流、功能键 |
 | 需要什么 | 一台 Mac | 无线版 TNT go，并已打开 ADB 网络调试 |
 | 形式 | macOS 菜单栏程序（Objective-C） | 安卓桌面应用（Java） |
 
@@ -61,7 +61,7 @@ TNT go 的硬件放到今天依然讲究，只是官方早已不再更新，接�
    ```
 
 3. 在“系统设置 → 隐私与安全性”里，给 TNT Go Driver 打开**辅助功能**和**输入监控**。
-4. 可选：想调节 TNT go 扬声器的音量，先装 [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole)，再按提示允许麦克风权限。
+4. 可选：想用 TNT go 的扬声器并调节音量，先装 [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole)，再按提示允许麦克风权限。只用 Mac 的扬声器，可以不装。
 
 脚本会在本机生成一个自签名证书（`~/Library/Application Support/TNTGoDriver/signing`），这样重新编译后不用重新授权，别删这个目录。
 
@@ -78,6 +78,21 @@ rm -r ~/Applications/TNTGoDriver.app ~/Library/"Application Support"/TNTGoDriver
 ## 隐私
 
 驱动没有联网功能。输入监控用来读取 TNT go 的触控和按键；麦克风权限只用于把系统声音从 BlackHole 转送到 TNT go，不录音。
+
+## 音量和亮度是怎么实现的
+
+**亮度**：直接调屏幕自己的背光，不是在画面上盖一层黑，所以画质不变，调暗还更省电。
+
+**音量**：TNT go 的喇叭只告诉 Mac“可以静音”，没有提供音量调节，所以系统音量条对它没用。驱动让声音先经过虚拟声卡 BlackHole，在那里调大小，再送到 TNT go：
+
+```
+音乐 → BlackHole 2ch（调音量）→ 本驱动 → TNT go 喇叭
+```
+
+- 切换输出请用小锤子菜单，或在系统里选 `Smartisan TNT go`，**不要手动选 BlackHole**，否则可能没有声音。
+- 中低音量会偏小，觉得轻可以拉到 70% 以上。
+
+为什么不用现成的软件、插上后滑杆为什么会拖不动、线该插哪里，都写在[方案选择与避坑](docs/WHY.md)里。
 
 ## 维护要点
 - **退出码有含义**：LaunchAgent 用 `KeepAlive.SuccessfulExit=false`，`exit(0)` 是退出，非 0（重启、崩溃）会被拉起。
